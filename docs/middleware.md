@@ -219,13 +219,51 @@ if __name__ == '__main__':
 
 ## SessionMiddleware
 
-Adds signed cookie-based HTTP sessions. Session information is readable but not modifiable.
+Adds signed HTTP sessions. By default the session data is stored in a signed cookie, where it is readable but not modifiable. A pluggable server-side store can be used instead; in that mode the cookie contains only a signed, opaque session identifier and the session data stays on the server.
 
 The session cookie is always set with the `"HttpOnly"` flag, preventing client-side JavaScript from accessing it.
 
 Access or modify the session data using the `request.session` dictionary interface.
 
 Changes to nested values are not tracked automatically. For example, `request.session["cart"].append(item)` does not mark the session as modified. Assign the updated value back to the session, such as `request.session["cart"] = cart`, to ensure the changes are saved.
+
+### Server-side sessions
+
+Pass a session store to keep session data on the server. The middleware writes only a signed session identifier to the cookie, so the amount of data in `request.session` is not limited by the browser's approximately 4 KB cookie limit.
+
+The built-in `InMemorySessionStore` keeps sessions in the current process, which is suitable for a single-process deployment and for tests. Multi-process or multi-host deployments should provide a shared store implementing the same `SessionStore` interface.
+
+```python
+from starlette.middleware.sessions import InMemorySessionStore, SessionMiddleware
+
+session_store = InMemorySessionStore()
+
+middleware = [
+    Middleware(SessionMiddleware, secret_key=..., session_store=session_store)
+]
+```
+
+A store implements `get(session_id)`, `set(session_id, data, max_age)`, and `delete(session_id)`. The methods may be synchronous or asynchronous; the middleware awaits their result when necessary. `get` returns a session dictionary or `None`, `set` receives the complete session snapshot, and `delete` removes the server-side record. An application may use the same store instance in multiple `SessionMiddleware` instances as long as the session identifiers cannot collide, or it may namespace identifiers inside its own store implementation.
+
+### Expiry and logout
+
+The same `max_age` value controls both the signed cookie and the server-side record. A store should reject or return `None` for records older than `max_age`; `InMemorySessionStore` does this automatically and removes expired records opportunistically. When `max_age` is `None`, the cookie has no `Max-Age` attribute and server-side records are not time-limited, although a store may still impose its own retention policy.
+
+Expiry is not extended by read-only requests. A request that modifies the session writes a new snapshot and refreshes both the cookie timestamp and the store lifetime. Clearing the session, for example with `request.session.clear()`, deletes the server-side record and sends an expired cookie, so later requests cannot recover the old data from the session identifier.
+
+```python
+async def logout(request: Request) -> Response:
+    request.session.clear()
+    return RedirectResponse("/")
+```
+
+### Concurrent writes
+
+Each request loads a snapshot and writes the complete session back when it is modified. In `InMemorySessionStore`, reads and writes are guarded by a lock, so operations are applied in the order they reach the store; if two requests write the same session concurrently, the later write replaces the earlier snapshot (last write wins). The two requests do not merge changes automatically. A shared store should provide equivalent ordering or its own compare-and-set policy, and applications that need to guarantee preservation of concurrent changes should serialize those writes at the application level.
+
+### Cookie-backed sessions
+
+The original signed-cookie mode remains available and is selected by default when no store is supplied. It can also be selected explicitly with `use_cookie_sessions=True`, even when a store has been configured. This mode is convenient for small sessions, but the whole session is sent to the browser, so large values can exceed the cookie size limit and cause the browser to truncate the cookie.
 
 The following arguments are supported:
 
@@ -237,6 +275,10 @@ The following arguments are supported:
 * `https_only` - Indicate that the `"Secure"` flag should be set (can be used with HTTPS only). Defaults to `False`. Set this to `True` in production to ensure the session cookie is only sent over HTTPS.
 * `domain` - Domain of the cookie used to share cookie between subdomains or cross-domains. The browser defaults the domain to the same host that set the cookie, excluding subdomains ([reference](https://developer.mozilla.org/en-US/docs/Web/HTTP/Cookies#domain_attribute)).
 * `partitioned` - Set the `Partitioned` flag when you write or clear the session cookie. Defaults to `False`. Set `https_only=True` when you enable it. For cross-site embeds, also set `same_site="none"`. This gives your embedded app a separate session for each top-level site ([reference](https://developer.mozilla.org/en-US/docs/Web/Privacy/Guides/Third-party_cookies/Partitioned_cookies)).
+* `session_store` - Store used for server-side sessions. Defaults to `None`, which selects signed-cookie sessions. Providing a store selects server-side sessions unless `use_cookie_sessions=True` is also set.
+* `use_cookie_sessions` - Set to `True` to keep the complete session in the signed cookie, or `False` to use server-side sessions. Defaults to `None`, which selects cookie sessions when no store is supplied and server-side sessions when a store is supplied.
+
+For compatibility with existing integrations, `store`, `backend`, and `session_backend` are accepted as aliases for `session_store`. The mode can also be selected with `cookie_sessions`, `server_side`, `server_side_sessions`, or `mode="cookie"` / `mode="server"`.
 
 
 ```python

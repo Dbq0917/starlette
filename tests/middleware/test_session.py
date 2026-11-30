@@ -1,10 +1,11 @@
 import re
+from typing import Any
 
 import pytest
 
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
-from starlette.middleware.sessions import Session, SessionMiddleware
+from starlette.middleware.sessions import InMemorySessionStore, Session, SessionMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Mount, Route
@@ -373,3 +374,110 @@ def test_session_persists_mutations(
 
     response = client.get("/view_session")
     assert response.json() == {"session": expected}
+
+
+def _server_side_session_app(store: InMemorySessionStore, **kwargs: Any) -> Starlette:
+    return Starlette(
+        routes=[
+            Route("/view_session", endpoint=view_session),
+            Route("/update_session", endpoint=update_session, methods=["POST"]),
+            Route("/clear_session", endpoint=clear_session, methods=["POST"]),
+        ],
+        middleware=[Middleware(SessionMiddleware, secret_key="example", session_store=store, **kwargs)],
+    )
+
+
+def test_server_side_session_keeps_large_data_out_of_cookie(test_client_factory: TestClientFactory) -> None:
+    store = InMemorySessionStore()
+    client = test_client_factory(_server_side_session_app(store))
+    large_value = "x" * (8 * 1024)
+
+    response = client.post("/update_session", json={"large": large_value})
+    assert response.json() == {"session": {"large": large_value}}
+    set_cookie = response.headers["set-cookie"]
+    assert len(set_cookie) < 4096
+    assert large_value not in set_cookie
+
+    response = client.get("/view_session")
+    assert response.json() == {"session": {"large": large_value}}
+
+
+def test_server_side_session_retrieves_by_signed_id(test_client_factory: TestClientFactory) -> None:
+    store = InMemorySessionStore()
+    client = test_client_factory(_server_side_session_app(store))
+
+    response = client.post("/update_session", json={"some": "data"})
+    assert response.json() == {"session": {"some": "data"}}
+
+    session_id = next(iter(store._sessions))
+    assert store._sessions[session_id].data == {"some": "data"}
+
+    response = client.get("/view_session")
+    assert response.json() == {"session": {"some": "data"}}
+
+
+def test_server_side_session_expires(test_client_factory: TestClientFactory) -> None:
+    store = InMemorySessionStore()
+    app = _server_side_session_app(store, max_age=-1)
+    client = test_client_factory(app)
+
+    response = client.post("/update_session", json={"some": "data"})
+    assert response.json() == {"session": {"some": "data"}}
+
+    expired_cookie_header = response.headers["set-cookie"]
+    expired_session_match = re.search(r"session=([^;]*);", expired_cookie_header)
+    assert expired_session_match is not None
+    expired_session_value = expired_session_match[1]
+    client = test_client_factory(app, cookies={"session": expired_session_value})
+    response = client.get("/view_session")
+    assert response.json() == {"session": {}}
+
+
+def test_server_side_session_clear_deletes_record(test_client_factory: TestClientFactory) -> None:
+    store = InMemorySessionStore()
+    client = test_client_factory(_server_side_session_app(store))
+
+    response = client.post("/update_session", json={"some": "data"})
+    assert response.json() == {"session": {"some": "data"}}
+    assert len(store._sessions) == 1
+
+    response = client.post("/clear_session")
+    assert response.json() == {"session": {}}
+    assert len(store._sessions) == 0
+    assert "Max-Age=0" not in response.headers["set-cookie"]
+    assert "expires=Thu, 01 Jan 1970 00:00:00 GMT" in response.headers["set-cookie"]
+
+    response = client.get("/view_session")
+    assert response.json() == {"session": {}}
+
+
+def test_cookie_sessions_can_still_be_selected(test_client_factory: TestClientFactory) -> None:
+    store = InMemorySessionStore()
+    app = _server_side_session_app(store, use_cookie_sessions=True)
+    client = test_client_factory(app)
+
+    response = client.post("/update_session", json={"some": "data"})
+    assert response.json() == {"session": {"some": "data"}}
+    assert len(store._sessions) == 0
+
+    response = client.get("/view_session")
+    assert response.json() == {"session": {"some": "data"}}
+
+
+@pytest.mark.anyio
+async def test_in_memory_store_last_write_wins() -> None:
+    store = InMemorySessionStore()
+    await store.set("session-id", {"version": 1}, 60)
+    await store.set("session-id", {"version": 2}, 60)
+
+    assert await store.get("session-id") == {"version": 2}
+
+
+@pytest.mark.anyio
+async def test_in_memory_store_removes_expired_sessions() -> None:
+    store = InMemorySessionStore()
+    await store.set("session-id", {"some": "data"}, -1)
+
+    assert await store.get("session-id") is None
+
+
