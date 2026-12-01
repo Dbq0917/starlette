@@ -139,15 +139,17 @@ state with `disconnected = await request.is_disconnected()`.
 
 Request files are normally sent as multipart form data (`multipart/form-data`).
 
-Signature: `request.form(max_files=1000, max_fields=1000, max_part_size=1024*1024)`
+Signature: `request.form(max_files=1000, max_fields=1000, max_part_size=1024*1024, max_file_size=None)`
 
 You can configure the maximum number of fields or files with `max_files` and
 `max_fields`. The `max_part_size` parameter limits the size of each non-file
 field; uploaded files are spooled to temporary storage and are not limited by
-`max_part_size`:
+`max_part_size`. Set `max_file_size` to limit the size of each uploaded file;
+the limit applies independently to every file in the request, and the default
+is `None`, which leaves file uploads unlimited:
 
 ```python
-async with request.form(max_files=1000, max_fields=1000, max_part_size=1024*1024):
+async with request.form(max_files=1000, max_fields=1000, max_part_size=1024*1024, max_file_size=None):
     ...
 ```
 
@@ -168,6 +170,7 @@ multidict, containing both file uploads and text input. File upload items are re
 * `file`: A <a href="https://docs.python.org/3/library/tempfile.html#tempfile.SpooledTemporaryFile" target="_blank">`SpooledTemporaryFile`</a> (a <a href="https://docs.python.org/3/glossary.html#term-file-like-object" target="_blank">file-like</a> object). This is the actual Python file that you can pass directly to other functions or libraries that expect a "file-like" object.
 * `headers`: A `Headers` object. Often this will only be the `Content-Type` header, but if additional headers were included in the multipart field they will be included here. Note that these headers have no relationship with the headers in `Request.headers`.
 * `size`: An `int` with uploaded file's size in bytes. This value is calculated from request's contents, making it better choice to find uploaded file's size than `Content-Length` header. `None` if not set.
+* `max_size`: An `int | None` with the configured maximum file size, or `None` if no limit was configured.
 
 `UploadFile` has the following `async` methods. They all call the corresponding file methods underneath (using the internal `SpooledTemporaryFile`).
 

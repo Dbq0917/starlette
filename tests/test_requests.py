@@ -8,9 +8,11 @@ from unittest.mock import AsyncMock
 import anyio
 import pytest
 
-from starlette.datastructures import URL, Address, State
+from starlette.applications import Starlette
+from starlette.datastructures import URL, Address, State, UploadFile
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
+from starlette.routing import Mount
 from starlette.types import Message, Receive, Scope, Send
 from tests.types import TestClientFactory
 
@@ -144,6 +146,35 @@ def test_request_form_context_manager(test_client_factory: TestClientFactory) ->
 
     response = client.post("/", data={"abc": "123 @"})
     assert response.json() == {"form": {"abc": "123 @"}}
+
+
+def test_request_form_file_exceeds_max_file_size(test_client_factory: TestClientFactory) -> None:
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        request = Request(scope, receive)
+        await request.form(max_file_size=10)
+
+    client = test_client_factory(Starlette(routes=[Mount("/", app=app)]))
+    response = client.post("/", files={"file": ("test.txt", b"x" * 11, "text/plain")})
+
+    assert response.status_code == 400
+    assert response.text == "File exceeded maximum size of 0KB."
+
+
+def test_request_form_file_within_max_file_size(test_client_factory: TestClientFactory) -> None:
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        request = Request(scope, receive)
+        form = await request.form(max_file_size=10)
+        upload = form["file"]
+        assert isinstance(upload, UploadFile)
+        response = JSONResponse({"content": (await upload.read()).decode(), "size": upload.size})
+        await request.close()
+        await response(scope, receive, send)
+
+    client = test_client_factory(app)
+    response = client.post("/", files={"file": ("test.txt", b"x" * 10, "text/plain")})
+
+    assert response.status_code == 200
+    assert response.json() == {"content": "x" * 10, "size": 10}
 
 
 def test_request_body_then_stream(test_client_factory: TestClientFactory) -> None:

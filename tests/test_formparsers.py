@@ -4,7 +4,7 @@ import codecs
 import os
 import threading
 from collections.abc import AsyncGenerator, Generator
-from contextlib import AbstractContextManager, nullcontext as does_not_raise
+from contextlib import AbstractContextManager, aclosing, nullcontext as does_not_raise
 from io import BytesIO
 from pathlib import Path
 from tempfile import SpooledTemporaryFile
@@ -1106,6 +1106,60 @@ def test_multipart_closes_tempfile_on_oserror(
         client.post("/", content=content, headers=headers)
 
     assert close_called
+
+
+@pytest.mark.anyio
+async def test_multipart_file_exceeds_max_file_size() -> None:
+    boundary = "boundary"
+    content = b"x" * 11
+    body = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="file"; filename="test.txt"\r\n'
+        f"Content-Type: text/plain\r\n\r\n"
+    ).encode() + content + f"\r\n--{boundary}--\r\n".encode()
+
+    async def stream() -> AsyncGenerator[bytes, None]:
+        yield body
+
+    async with aclosing(stream()) as async_stream:
+        parser = MultiPartParser(
+            Headers({"Content-Type": f"multipart/form-data; boundary={boundary}"}),
+            async_stream,
+            max_file_size=10,
+        )
+
+        with pytest.raises(MultiPartException, match="File exceeded maximum size of 0KB."):
+            await parser.parse()
+
+    assert parser._files_to_close_on_error
+    assert all(tempfile.closed for tempfile in parser._files_to_close_on_error)
+
+
+@pytest.mark.anyio
+async def test_multipart_file_within_max_file_size() -> None:
+    boundary = "boundary"
+    content = b"x" * 10
+    body = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="file"; filename="test.txt"\r\n'
+        f"Content-Type: text/plain\r\n\r\n"
+    ).encode() + content + f"\r\n--{boundary}--\r\n".encode()
+
+    async def stream() -> AsyncGenerator[bytes, None]:
+        yield body
+
+    parser = MultiPartParser(
+        Headers({"Content-Type": f"multipart/form-data; boundary={boundary}"}),
+        stream(),
+        max_file_size=10,
+    )
+    form = await parser.parse()
+    upload = form["file"]
+
+    assert isinstance(upload, UploadFile)
+    assert upload.size == 10
+    assert await upload.read() == content
+    await form.close()
 
 
 def test_form_message_is_deprecated() -> None:

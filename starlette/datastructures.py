@@ -443,11 +443,17 @@ class UploadFile:
         size: int | None = None,
         filename: str | None = None,
         headers: Headers | None = None,
+        max_size: int | None = None,
+        max_file_size: int | None = None,
     ) -> None:
         self.filename = filename
         self.file = file
         self.size = size
         self.headers = headers or Headers()
+        if max_size is not None and max_file_size is not None and max_size != max_file_size:
+            raise ValueError("`max_size` and `max_file_size` must match when both are provided.")
+        self.max_size = max_size if max_size is not None else max_file_size
+        self.max_file_size = self.max_size
 
         # Capture max size from SpooledTemporaryFile if one is provided. This slightly speeds up future checks.
         # Note 0 means unlimited mirroring SpooledTemporaryFile's __init__
@@ -474,6 +480,12 @@ class UploadFile:
 
     async def write(self, data: bytes) -> None:
         new_data_len = len(data)
+        if self.max_size is not None:
+            current_size = self.size if self.size is not None else self.file.tell()
+            if current_size + new_data_len > self.max_size:
+                from starlette.formparsers import FileSizeLimitError
+
+                raise FileSizeLimitError(f"File exceeded maximum size of {int(self.max_size / 1024)}KB.")
         if self.size is not None:
             self.size += new_data_len
 
