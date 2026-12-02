@@ -135,7 +135,8 @@ class StaticFiles:
 
         if stat_result and stat.S_ISREG(stat_result.st_mode):
             # We have a static file to serve.
-            return self.file_response(full_path, stat_result, scope)
+            etag = await anyio.to_thread.run_sync(self._get_content_etag, full_path, stat_result)
+            return self.file_response(full_path, stat_result, scope, etag=etag)
 
         elif stat_result and stat.S_ISDIR(stat_result.st_mode) and self.html:
             # We're in HTML mode, and have got a directory URL.
@@ -148,13 +149,20 @@ class StaticFiles:
                     url = URL(scope=scope)
                     url = url.replace(path=url.path + "/")
                     return RedirectResponse(url=url)
-                return self.file_response(full_path, stat_result, scope)
+                etag = await anyio.to_thread.run_sync(self._get_content_etag, full_path, stat_result)
+                return self.file_response(full_path, stat_result, scope, etag=etag)
 
         if self.html:
             # Check for '404.html' if we're in HTML mode.
             full_path, stat_result = await anyio.to_thread.run_sync(self.lookup_path, "404.html")
             if stat_result and stat.S_ISREG(stat_result.st_mode):
-                return FileResponse(full_path, stat_result=stat_result, status_code=404)
+                etag = await anyio.to_thread.run_sync(self._get_content_etag, full_path, stat_result)
+                return FileResponse(
+                    full_path,
+                    stat_result=stat_result,
+                    status_code=404,
+                    headers={"etag": etag},
+                )
         raise HTTPException(status_code=404)
 
     def lookup_path(self, path: str) -> tuple[str, os.stat_result | None]:
@@ -184,13 +192,20 @@ class StaticFiles:
         stat_result: os.stat_result,
         scope: Scope,
         status_code: int = 200,
+        etag: str | None = None,
     ) -> Response:
         request_headers = Headers(scope=scope)
 
-        response = FileResponse(full_path, status_code=status_code, stat_result=stat_result)
+        headers = {"etag": etag} if etag is not None else None
+        response = FileResponse(full_path, status_code=status_code, stat_result=stat_result, headers=headers)
         if self.is_not_modified(response.headers, request_headers):
             return NotModifiedResponse(response.headers)
         return response
+
+    def _get_content_etag(self, full_path: PathLike, stat_result: os.stat_result) -> str:
+        # Compute (or fetch the cached) content digest in a worker thread so
+        # the response constructor never reads the file on the event loop.
+        return FileResponse._get_content_etag(full_path, stat_result)
 
     async def check_config(self) -> None:
         """

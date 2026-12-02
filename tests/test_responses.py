@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import os
 import re
 import sys
@@ -379,6 +380,46 @@ def test_file_response_ignores_weak_if_range(tmp_path: Path, test_client_factory
     assert response.status_code == status.HTTP_200_OK
     assert response.content == content
     assert "content-range" not in response.headers
+
+
+def test_file_response_etag_is_content_based_and_shared_with_range(
+    tmp_path: Path, test_client_factory: TestClientFactory
+) -> None:
+    content = b"file content!"
+    path = tmp_path / "hello.txt"
+    path.write_bytes(content)
+    expected_etag = f'"{hashlib.md5(content, usedforsecurity=False).hexdigest()}"'
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        await FileResponse(path=path)(scope, receive, send)
+
+    client = test_client_factory(app)
+
+    response = client.get("/")
+    assert response.headers["etag"] == expected_etag
+
+    # The same content etag drives conditional range requests.
+    ranged = client.get("/", headers={"range": "bytes=0-4", "if-range": expected_etag})
+    assert ranged.status_code == status.HTTP_206_PARTIAL_CONTENT
+    assert ranged.content == content[:5]
+
+    # A same-length rewrite must not be able to reuse the cached fingerprint.
+    rewritten = b"data content!"
+    assert len(rewritten) == len(content)
+    original_stat = path.stat()
+    replacement = tmp_path / "hello.txt.new"
+    replacement.write_bytes(rewritten)
+    os.replace(replacement, path)
+    os.utime(path, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+    rewritten_etag = f'"{hashlib.md5(rewritten, usedforsecurity=False).hexdigest()}"'
+
+    stale_ranged = client.get("/", headers={"range": "bytes=0-4", "if-range": expected_etag})
+    assert stale_ranged.status_code == status.HTTP_200_OK
+    assert stale_ranged.content == rewritten
+
+    refreshed = client.get("/", headers={"range": "bytes=0-4", "if-range": rewritten_etag})
+    assert refreshed.status_code == status.HTTP_206_PARTIAL_CONTENT
+    assert refreshed.content == rewritten[:5]
 
 
 @pytest.mark.anyio

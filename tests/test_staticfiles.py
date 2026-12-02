@@ -1,3 +1,4 @@
+import hashlib
 import os
 import stat
 import tempfile
@@ -280,6 +281,47 @@ def test_staticfiles_200_with_etag_mismatch_and_timestamp_match(
     second_resp = client.get("/example.txt", headers={"if-none-match": '"123"', "if-modified-since": last_modified})
     assert second_resp.status_code == 200
     assert second_resp.content == b"<file content>"
+
+
+def test_staticfiles_etag_tracks_content_of_same_length_rewrite(
+    tmp_path: Path, test_client_factory: TestClientFactory
+) -> None:
+    path = tmp_path / "example.txt"
+    original_content = b"<file content>"
+    rewritten_content = b"<data content>"
+    assert len(original_content) == len(rewritten_content)
+    path.write_bytes(original_content)
+
+    app = StaticFiles(directory=tmp_path)
+    client = test_client_factory(app)
+
+    first_response = client.get("/example.txt")
+    assert first_response.status_code == 200
+    assert first_response.headers["etag"] == f'"{hashlib.md5(original_content, usedforsecurity=False).hexdigest()}"'
+    original_etag = first_response.headers["etag"]
+
+    # Simulate a deploy tool that keeps the size and timestamp: replace the
+    # file atomically (new inode) and restore the original mtime.
+    stat_result = path.stat()
+    replacement = tmp_path / "example.txt.new"
+    replacement.write_bytes(rewritten_content)
+    os.replace(replacement, path)
+    os.utime(path, ns=(stat_result.st_atime_ns, stat_result.st_mtime_ns))
+    assert path.stat().st_ino != stat_result.st_ino
+
+    # The old (mtime/size based) fingerprint would have kept serving 304.
+    stale_response = client.get("/example.txt", headers={"if-none-match": original_etag})
+    assert stale_response.status_code == 200
+    assert stale_response.content == rewritten_content
+
+    refreshed_response = client.get("/example.txt")
+    assert refreshed_response.headers["etag"] == (
+        f'"{hashlib.md5(rewritten_content, usedforsecurity=False).hexdigest()}"'
+    )
+    assert refreshed_response.headers["etag"] != original_etag
+
+    fresh_response = client.get("/example.txt", headers={"if-none-match": refreshed_response.headers["etag"]})
+    assert fresh_response.status_code == 304
 
 
 def test_staticfiles_304_with_last_modified_compare_last_req(

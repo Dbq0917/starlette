@@ -303,6 +303,10 @@ class RangeNotSatisfiable(Exception):
 class FileResponse(Response):
     chunk_size = 64 * 1024
     max_ranges = 100
+    # Content digests keyed by (path, mtime, size, inode) so a file is only
+    # fully read once per on-disk version; same-length rewrites still change
+    # the digest because the key changes (typically a new inode or mtime).
+    etag_cache: dict[tuple[str, int, int, int], str] = {}
 
     def __init__(
         self,
@@ -335,14 +339,37 @@ class FileResponse(Response):
         if stat_result is not None:
             self.set_stat_headers(stat_result)
 
+    @classmethod
+    def _get_content_etag(cls, path: str | os.PathLike[str], stat_result: os.stat_result) -> str:
+        cache_key = (
+            os.fspath(path),
+            stat_result.st_mtime_ns,
+            stat_result.st_size,
+            stat_result.st_ino,
+        )
+        etag = cls.etag_cache.get(cache_key)
+        if etag is None:
+            digest = hashlib.md5(usedforsecurity=False)
+            with open(path, mode="rb") as file:
+                for chunk in iter(lambda: file.read(cls.chunk_size), b""):
+                    digest.update(chunk)
+            etag = f'"{digest.hexdigest()}"'
+            cls.etag_cache[cache_key] = etag
+        return etag
+
     def set_stat_headers(self, stat_result: os.stat_result) -> None:
         content_length = str(stat_result.st_size)
         last_modified = formatdate(stat_result.st_mtime, usegmt=True)
-        etag_base = str(stat_result.st_mtime) + "-" + str(stat_result.st_size)
-        etag = f'"{hashlib.md5(etag_base.encode(), usedforsecurity=False).hexdigest()}"'
 
         self.headers.setdefault("content-length", content_length)
         self.headers.setdefault("last-modified", last_modified)
+
+    async def _ensure_content_etag(self, stat_result: os.stat_result) -> None:
+        # A caller-supplied `etag` header always wins, so only derive the
+        # content digest when one was not explicitly provided.
+        if "etag" in self.headers:
+            return
+        etag = await anyio.to_thread.run_sync(self._get_content_etag, self.path, stat_result)
         self.headers.setdefault("etag", etag)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -355,15 +382,17 @@ class FileResponse(Response):
         if self.stat_result is None:
             try:
                 stat_result = await anyio.to_thread.run_sync(os.stat, self.path)
-                self.set_stat_headers(stat_result)
             except FileNotFoundError:
                 raise RuntimeError(f"File at path {self.path} does not exist.")
             else:
                 mode = stat_result.st_mode
                 if not stat.S_ISREG(mode):
                     raise RuntimeError(f"File at path {self.path} is not a file.")
+                await anyio.to_thread.run_sync(self.set_stat_headers, stat_result)
         else:
             stat_result = self.stat_result
+
+        await self._ensure_content_etag(stat_result)
 
         headers = Headers(scope=scope)
         http_range = headers.get("range")
